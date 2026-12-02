@@ -1,5 +1,6 @@
 import json
 from .store import transaction,record,audit_run
+from . import placement
 
 @audit_run('wave')
 def run(db,x):
@@ -31,7 +32,21 @@ def run(db,x):
                 parent=db.execute('SELECT state FROM waves WHERE id=?',(wave['parent'],)).fetchone()
                 if not parent or parent['state']!='complete':return {'decision':'blocked','reason':'parent_incomplete'}
             if db.execute("SELECT 1 FROM migrations WHERE state='rejected'").fetchone():return {'decision':'blocked','reason':'migration_failed'}
-            if db.execute("SELECT 1 FROM api_usage WHERE state='observed'").fetchone():return {'decision':'blocked','reason':'deprecated_api_pending'}
+            # Re-evaluate the REAL per-node placement at the actual release
+            # start point.  A successful inventory.verify is only a snapshot:
+            # a scheduler intent/lease landing on this node afterwards must
+            # invalidate it as a release credential.
+            api_scope=x.get('deprecated_apis') or x.get('deprecated_api')
+            if isinstance(api_scope,str):api_scope=[api_scope]
+            if not api_scope:api_scope=placement.known_deprecated_apis(db)
+            assessment=placement.evaluate_node(db,x['node'],now=x.get('now'),apis=api_scope or None)
+            if not assessment['allowed']:
+                record(db,'wave',x['transition'],'release_blocked_placement',1,
+                       {'wave':x['id'],'node':x['node'],'at':x.get('now'),
+                        'blockers':assessment['blockers']})
+                return {'decision':'blocked','reason':'deprecated_api_pending',
+                        'blockers':assessment['blockers'],
+                        'placement':placement._compact(assessment)}
             node=db.execute('SELECT * FROM nodes WHERE id=? AND verified_at IS NOT NULL',(x['node'],)).fetchone()
             if not node:return {'decision':'blocked','reason':'unverified_node'}
             if x.get('zone',node['zone'])!=node['zone']:
@@ -43,10 +58,11 @@ def run(db,x):
             if existing>=wave['max_unavailable'] or zone>=limit:return {'decision':'blocked','reason':'availability_budget'}
             released_at=x.get('now',node['verified_at'])
             if released_at<node['verified_at']:return {'decision':'blocked','reason':'release_before_verification'}
+            assessment['at']=released_at
             db.execute('INSERT INTO transitions VALUES(?,?,?,?,?,?,?)',(x['transition'],x['id'],x['node'],node['zone'],node['generation'],released_at,'applying'))
             db.execute("UPDATE waves SET state='applying' WHERE id=?",(x['id'],))
             record(db,'wave',x['transition'],'release',1,x)
-            return {'decision':'released'}
+            return {'decision':'released','placement':placement._compact(assessment)}
         if x['op']=='finish':
             row=db.execute('SELECT * FROM transitions WHERE id=?',(x['transition'],)).fetchone()
             if not row:return {'decision':'blocked','reason':'unknown_transition'}

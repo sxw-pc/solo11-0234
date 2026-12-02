@@ -1,6 +1,7 @@
 import json
 from .store import transaction,record,audit_run
 from .compat import effective
+from . import placement
 
 @audit_run('migration')
 def run(db,x):
@@ -24,6 +25,9 @@ def run(db,x):
                        (x['id'],x['workload'],x['old_api'],x['new_api'],expected,observed,baseline['version'],state))
             if state=='verified':
                 db.execute('INSERT INTO workload_configs VALUES(?,?,?) ON CONFLICT(workload) DO UPDATE SET version=excluded.version,state=excluded.state',(x['workload'],x.get('new_config_version','migrated'),'active'))
+                placement.link_migration(db,x['workload'],x['old_api'],x['id'],
+                                         config_version=x.get('new_config_version','migrated'),
+                                         at=placement.at_of(x))
             db.execute("UPDATE api_usage SET state='migrated' WHERE workload=? AND api=? AND ?='verified'",(x['workload'],x['old_api'],state))
             record(db,'migration',x['id'],'verify',1,x)
             return {'decision':state}
@@ -52,6 +56,7 @@ def run(db,x):
             db.execute('INSERT INTO workload_configs VALUES(?,?,?) ON CONFLICT(workload) DO UPDATE SET version=excluded.version,state=excluded.state',(workload,row['config_version'],'restored'))
             db.execute("UPDATE api_usage SET state='observed' WHERE workload=? AND api=? AND state='migrated'",
                        (workload,migration['old_api']))
+            placement.note_rollback(db,row['migration_id'],x['id'],at=placement.at_of(x))
             record(db,'migration',x['id'],'rollback',2,x)
             return {'decision':'rolled_back','node_version':row['node_version'],'config_version':row['config_version']}
         raise ValueError(x['op'])
